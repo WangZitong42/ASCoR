@@ -599,8 +599,6 @@ def save_checkpoint(
     model,
     optimizer,
     epoch,
-    miou,
-    ious,
     args,
     path: Path,
     role: str,
@@ -609,15 +607,9 @@ def save_checkpoint(
     checkpoint = {
         "epoch": int(epoch),
         "checkpoint_role": role,
-        "selection_policy": "fixed training epoch; target validation is monitoring only",
+        "selection_policy": "fixed training epoch",
         "variant": args.variant,
         "variant_config": VARIANT_CONFIG[args.variant],
-        "target_monitor_mIoU": None if miou is None else float(miou),
-        "per_class_iou": (
-            None
-            if ious is None
-            else {k: float(v) for k, v in zip(base.CLASS_NAMES, ious)}
-        ),
         "model_state_dict": {
             key: value.detach().cpu()
             for key, value in model.state_dict().items()
@@ -645,16 +637,7 @@ def parse_args():
         "--train-ann-dir",
         default="data/LoveDA/Train/Urban/masks_png",
     )
-    parser.add_argument(
-        "--val-img-dir",
-        default="data/LoveDA/Val/Rural/images_png",
-    )
-    parser.add_argument(
-        "--val-ann-dir",
-        default="data/LoveDA/Val/Rural/masks_png",
-    )
     parser.add_argument("--max-train", type=int, default=None)
-    parser.add_argument("--max-val", type=int, default=None)
     parser.add_argument("--epochs", type=int, default=5)
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--weight-decay", type=float, default=0.05)
@@ -692,7 +675,6 @@ def parse_args():
     parser.add_argument("--structure-scale", type=float, default=0.05)
 
     parser.add_argument("--seed", type=int, default=None)
-    parser.add_argument("--eval-interval", type=int, default=5)
     parser.add_argument("--save-interval", type=int, default=5)
     parser.add_argument("--resume-ckpt", default="")
     parser.add_argument("--work-dir", default="")
@@ -702,8 +684,8 @@ def parse_args():
 
 def main():
     args = parse_args()
-    if args.eval_interval < 1 or args.save_interval < 1:
-        raise ValueError("eval/save intervals must be >= 1")
+    if args.save_interval < 1:
+        raise ValueError("save interval must be >= 1")
     if not 0.0 <= args.appearance_strength <= 1.0:
         raise ValueError("--appearance-strength must be in [0, 1]")
     if not 0.0 < args.max_rescue_weight <= 1.0:
@@ -723,11 +705,7 @@ def main():
     train_set = base.LoveDASingleImageDataset(
         args.train_img_dir, args.train_ann_dir, args.resize, args.max_train
     )
-    val_set = base.LoveDASingleImageDataset(
-        args.val_img_dir, args.val_ann_dir, args.resize, args.max_val
-    )
     train_loader = DataLoader(train_set, batch_size=1, shuffle=True, num_workers=0)
-    val_loader = DataLoader(val_set, batch_size=1, shuffle=False, num_workers=0)
 
 
     cfg = VARIANT_CONFIG[args.variant]
@@ -800,7 +778,7 @@ def main():
         print("[Resume] optimizer state restored")
 
     print(f"[TSDB] Training | epochs={args.epochs} "
-          f"train_images={len(train_set)} val_images={len(val_set)}", flush=True)
+          f"train_images={len(train_set)}", flush=True)
     print(f"[TSDB] Output: {work_dir}", flush=True)
 
     history = []
@@ -809,8 +787,6 @@ def main():
         with open(history_path, "r", encoding="utf-8") as handle:
             history = json.load(handle)
 
-    last_miou = None
-    last_ious = None
     for epoch in range(start_epoch, args.epochs + 1):
         train_log = train_one_epoch(
             model,
@@ -823,19 +799,7 @@ def main():
             tcsb=tcsb,
         )
         log_epoch("TSDB", epoch, args.epochs, train_log)
-        should_eval = epoch % args.eval_interval == 0 or epoch == args.epochs
         record = {"epoch": epoch, "train_log": train_log}
-        current_miou = None
-        current_ious = None
-        if should_eval:
-            current_miou, current_ious = base.evaluate(
-                model, val_loader, device, args.resize
-            )
-            last_miou, last_ious = current_miou, current_ious
-            record["target_monitor_mIoU"] = last_miou
-            record["per_class_iou"] = {
-                key: float(value) for key, value in zip(base.CLASS_NAMES, last_ious)
-            }
 
         history.append(record)
         with open(history_path, "w", encoding="utf-8") as handle:
@@ -846,8 +810,6 @@ def main():
                 model,
                 optimizer,
                 epoch,
-                current_miou,
-                current_ious,
                 args,
                 work_dir / f"epoch_{epoch:02d}.pth",
                 role="fixed_epoch_snapshot",
@@ -859,8 +821,6 @@ def main():
         model,
         optimizer,
         args.epochs,
-        last_miou,
-        last_ious,
         args,
         work_dir / "final_tsdb.pth",
         role="formal_final_epoch",

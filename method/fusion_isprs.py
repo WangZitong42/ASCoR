@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from method.logging_utils import log_epoch, log_fusion_evaluation
+from method import bixded
+from method.router_split import source_loaders_indices
 
 import argparse
 import json
@@ -17,7 +19,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from PIL import Image
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 from method.logging_utils import progress as tqdm
 
 
@@ -117,7 +119,7 @@ class ResidualDepthwiseBlock(nn.Module):
         return self.activation(x + residual)
 
 
-class SelectiveRescueRouter(nn.Module):
+class BiXDEDRouter(nn.Module):
 
 
     def __init__(
@@ -148,7 +150,7 @@ class SelectiveRescueRouter(nn.Module):
 
 
         nn.init.zeros_(self.output.weight)
-        nn.init.constant_(self.output.bias, -2.0)
+        nn.init.zeros_(self.output.bias)
 
     def forward(self, features: torch.Tensor) -> torch.Tensor:
         output_size = features.shape[-2:]
@@ -225,17 +227,9 @@ def bounded_soft_fusion(
     max_b_weight: float,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
 
-    probability_a = F.softmax(logits_a.float(), dim=1)
-    probability_b = F.softmax(logits_b.float(), dim=1)
-    gate = route_logits.sigmoid()
-    weight_b = float(max_b_weight) * gate
-    probability_fused = (
-        (1.0 - weight_b) * probability_a + weight_b * probability_b
-    )
-    probability_fused = probability_fused / probability_fused.sum(
-        dim=1, keepdim=True
-    ).clamp_min(1e-8)
-    return probability_fused, weight_b, gate
+    if float(max_b_weight) != bixded.MAX_B_WEIGHT:
+        raise ValueError("BiXDED uses Expert B weights between 0 and 0.4")
+    return bixded.adaptive_fusion(logits_a, logits_b, route_logits)
 
 
 def fused_cross_entropy(
@@ -461,7 +455,7 @@ def frozen_logits(
 
 
 def train_one_epoch(
-    router: SelectiveRescueRouter,
+    router: BiXDEDRouter,
     tcsb: ablation.FrozenTCSB,
     tsdb: ablation.TSDB,
     loader: DataLoader,
@@ -479,6 +473,7 @@ def train_one_epoch(
         loss_ce=0.0,
         loss_xded=0.0,
         loss_cons=0.0,
+        loss_anchor=0.0,
         lambda_xded_eff=0.0,
         batches=0.0,
         augmented_batches=0.0,
@@ -489,6 +484,7 @@ def train_one_epoch(
     for batch_index, batch in enumerate(
         tqdm(loader, desc="Fusion training", leave=False)
     ):
+        source_index = loader.dataset.indices[batch_index]
         image_original = _open_image(batch["img_path"][0], resize)
         target = batch["gt"][0].to(device, non_blocking=True)
 
@@ -498,6 +494,8 @@ def train_one_epoch(
             image_original,
             resize,
         )
+        logits_a_original = logits_a_original.half().float()
+        logits_b_original = logits_b_original.half().float()
         masks_original = relation_masks(
             logits_a_original,
             logits_b_original,
@@ -525,12 +523,15 @@ def train_one_epoch(
             temperature=args.xded_temperature,
             negative_cost=float(args.negative_cost),
         )
+        loss_anchor_original = bixded.anchor_loss(weight_original)
 
-        use_augmented = random.random() < float(args.router_aug_prob)
+        use_augmented = bixded.use_source_augmentation(
+            args.seed, source_index, epoch, float(args.router_aug_prob), "isprs"
+        )
         if use_augmented:
-            image_augmented, _, _ = ablation.domain_randomize(
-                image_original,
-                strength=float(args.router_aug_strength),
+            image_augmented = bixded.source_augmentation(
+                image_original, ablation.domain_randomize, args.seed,
+                source_index, epoch, args.router_aug_strength, "isprs",
             )
             logits_a_augmented, logits_b_augmented = frozen_logits(
                 tcsb,
@@ -538,6 +539,8 @@ def train_one_epoch(
                 image_augmented,
                 resize,
             )
+            logits_a_augmented = logits_a_augmented.half().float()
+            logits_b_augmented = logits_b_augmented.half().float()
             masks_augmented = relation_masks(
                 logits_a_augmented,
                 logits_b_augmented,
@@ -565,6 +568,9 @@ def train_one_epoch(
             )
             loss_ce = 0.5 * (loss_ce_original + loss_ce_augmented)
             loss_xded = 0.5 * (loss_xded_original + loss_xded_augmented)
+            loss_anchor = 0.5 * (
+                loss_anchor_original + bixded.anchor_loss(weight_augmented)
+            )
             loss_cons = router_consistency_loss(
                 gate_original,
                 gate_augmented,
@@ -575,6 +581,7 @@ def train_one_epoch(
         else:
             loss_ce = loss_ce_original
             loss_xded = loss_xded_original
+            loss_anchor = loss_anchor_original
             loss_cons = gate_original.sum() * 0.0
 
         if args.xded_warmup_epochs > 0:
@@ -592,6 +599,7 @@ def train_one_epoch(
             loss_ce
             + lambda_xded_eff * loss_xded
             + float(args.lambda_cons) * loss_cons
+            + float(args.lambda_anchor) * loss_anchor
         )
         loss_total.backward()
         if args.grad_clip > 0:
@@ -611,6 +619,7 @@ def train_one_epoch(
         running["loss_ce"] += float(loss_ce.detach().cpu())
         running["loss_xded"] += float(loss_xded.detach().cpu())
         running["loss_cons"] += float(loss_cons.detach().cpu())
+        running["loss_anchor"] += float(loss_anchor.detach().cpu())
         running["lambda_xded_eff"] += float(lambda_xded_eff)
         running["batches"] += 1.0
 
@@ -631,6 +640,7 @@ def train_one_epoch(
         "loss_ce": running["loss_ce"] / batches,
         "loss_xded": running["loss_xded"] / batches,
         "loss_cons": running["loss_cons"] / batches,
+        "loss_anchor": running["loss_anchor"] / batches,
         "lambda_xded_eff": running["lambda_xded_eff"] / batches,
         "trained_batches": running["batches"],
         "augmented_batches": running["augmented_batches"],
@@ -643,7 +653,7 @@ def train_one_epoch(
 
 @torch.inference_mode()
 def evaluate(
-    router: SelectiveRescueRouter,
+    router: BiXDEDRouter,
     tcsb: ablation.FrozenTCSB,
     tsdb: ablation.TSDB,
     loader: DataLoader,
@@ -728,8 +738,13 @@ def print_evaluation(label: str, result: Dict) -> None:
 
 def save_router_checkpoint(path, router, optimizer, epoch, args,
                            tsdb_checkpoint, target_monitor):
+    source_split = {"method": "numpy_permutation", "seed": int(args.seed),
+                    "train_count": 96, "select_count": 24}
     torch.save({
+        "checkpoint_role": "BiXDED",
         "epoch": int(epoch),
+        "source_split": source_split,
+        "source_selected_miou": getattr(args, "source_selected_miou", None),
         "router_state_dict": {k: v.detach().cpu() for k, v in router.state_dict().items()},
         "optimizer_state_dict": optimizer.state_dict(),
         "args": vars(args),
@@ -738,6 +753,8 @@ def save_router_checkpoint(path, router, optimizer, epoch, args,
         "tcsb_lora_checkpoint": args.tcsb_lora_ckpt,
         "tsdb_checkpoint": args.tsdb_ckpt,
         "max_b_weight": float(args.max_b_weight),
+        "base_b_weight": bixded.BASE_B_WEIGHT,
+        "weight_formula": bixded.WEIGHT_FORMULA,
     }, path)
 
 
@@ -809,18 +826,20 @@ def parse_args():
         "--target-img-dir",
         default=(
             "data/isprs_dg/"
-            "vaihingen_irrg_cross_398/img_dir/val"
+            "vaihingen_irrg/img_dir/val"
         ),
     )
     parser.add_argument(
         "--target-ann-dir",
         default=(
             "data/isprs_dg/"
-            "vaihingen_irrg_cross_398/ann_dir/val"
+            "vaihingen_irrg/ann_dir/val"
         ),
     )
     parser.add_argument("--max-train", type=int, default=None)
     parser.add_argument("--max-target", type=int, default=None)
+    parser.add_argument("--router-source-img-dir", default="")
+    parser.add_argument("--router-source-ann-dir", default="")
     parser.add_argument("--num-workers", type=int, default=0)
 
     parser.add_argument("--epochs", type=int, default=3)
@@ -838,9 +857,10 @@ def parse_args():
     parser.add_argument(
         "--max-b-weight",
         type=float,
-        default=0.20,
-        help="Upper bound of continuous TSDB probability weight.",
+        default=0.40,
+        help="BiXDED upper bound for Expert B probability weight.",
     )
+    parser.add_argument("--lambda-anchor", type=float, default=0.02)
     parser.add_argument("--lambda-xded", type=float, default=0.5)
     parser.add_argument("--xded-temperature", type=float, default=4.0)
     parser.add_argument("--xded-warmup-epochs", type=float, default=1.0)
@@ -850,7 +870,7 @@ def parse_args():
 
     parser.add_argument("--eval-interval", type=int, default=1)
     parser.add_argument("--save-interval", type=int, default=1)
-    parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--seed", type=int, default=3407)
     parser.add_argument("--resume-router-ckpt", default="")
     parser.add_argument("--eval-only", action="store_true")
     parser.add_argument("--work-dir", required=True)
@@ -859,15 +879,19 @@ def parse_args():
 
 def main():
     args = parse_args()
+    if args.eval_only and not args.resume_router_ckpt:
+        raise ValueError("--eval-only requires --resume-router-ckpt")
+    if args.resume_router_ckpt and not args.eval_only:
+        raise ValueError("Router training resumes require the source selection history")
     if args.epochs < 1:
         raise ValueError("--epochs must be >= 1")
     if args.eval_interval < 1 or args.save_interval < 1:
         raise ValueError("eval/save intervals must be >= 1")
     if args.negative_cost < 1.0:
         raise ValueError("--negative-cost must be >= 1.0")
-    if not 0.0 < args.max_b_weight < 1.0:
-        raise ValueError("--max-b-weight must be in (0, 1)")
-    if args.lambda_xded < 0.0 or args.lambda_cons < 0.0:
+    if args.max_b_weight != bixded.MAX_B_WEIGHT:
+        raise ValueError("BiXDED requires --max-b-weight 0.4")
+    if args.lambda_xded < 0.0 or args.lambda_cons < 0.0 or args.lambda_anchor < 0.0:
         raise ValueError("loss weights must be >= 0")
     if args.xded_temperature <= 0.0:
         raise ValueError("--xded-temperature must be > 0")
@@ -880,11 +904,11 @@ def main():
 
     work_dir = Path(args.work_dir)
     os.makedirs(work_dir, exist_ok=True)
-    base.set_seed(args.seed)
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
 
     tcsb, tsdb, checkpoint_b = resolve_models(args, device)
-    router = SelectiveRescueRouter(
+    base.set_seed(args.seed)
+    router = BiXDEDRouter(
         num_classes=NUM_CLASSES,
         hidden_dim=args.hidden_dim,
         router_scale=args.router_scale,
@@ -897,149 +921,90 @@ def main():
         eps=1e-8,
     )
 
-    start_epoch = 1
     if args.resume_router_ckpt:
         resume = _safe_torch_load(args.resume_router_ckpt)
+        bixded.check_checkpoint(resume)
         router.load_state_dict(resume["router_state_dict"], strict=True)
-        if "optimizer_state_dict" in resume and not args.eval_only:
-            optimizer.load_state_dict(resume["optimizer_state_dict"])
-        start_epoch = int(resume.get("epoch", 0)) + 1
-        print(f"[Resume router] epoch={start_epoch - 1}")
-
-    train_set = None if args.eval_only else base.ISPRSSingleImageDataset(
-        args.train_img_dir,
-        args.train_ann_dir,
-        args.resize,
-        args.max_train,
-    )
-    target_set = base.ISPRSSingleImageDataset(
-        args.target_img_dir,
-        args.target_ann_dir,
-        args.resize,
-        args.max_target,
-    )
-    if (train_set is not None and len(train_set) == 0) or len(target_set) == 0:
-        raise RuntimeError("Training or target-monitor dataset contains no pairs")
-    train_loader = None if args.eval_only else DataLoader(
-        train_set,
-        batch_size=1,
-        shuffle=True,
-        num_workers=args.num_workers,
-        pin_memory=torch.cuda.is_available(),
-    )
-    target_loader = DataLoader(
-        target_set,
-        batch_size=1,
-        shuffle=False,
-        num_workers=args.num_workers,
-        pin_memory=torch.cuda.is_available(),
-    )
 
     if args.eval_only:
-        print(f"[Fusion] Evaluation | images={len(target_set)}", flush=True)
-    else:
-        print(f"[Fusion] Training | epochs={args.epochs} "
-              f"train_images={len(train_set)} val_images={len(target_set)}", flush=True)
-    print(f"[Fusion] Output: {work_dir}", flush=True)
-
-    if args.eval_only:
-        if not args.resume_router_ckpt:
-            raise ValueError("--eval-only requires --resume-router-ckpt")
+        target_set = base.ISPRSSingleImageDataset(
+            args.target_img_dir, args.target_ann_dir, args.resize,
+            args.max_target,
+        )
+        target_loader = DataLoader(
+            target_set, batch_size=1, shuffle=False, num_workers=args.num_workers,
+            pin_memory=torch.cuda.is_available(),
+        )
         result = evaluate(
-            router,
-            tcsb,
-            tsdb,
-            target_loader,
-            device,
-            args.resize,
-            args.max_b_weight,
-            "Evaluation",
+            router, tcsb, tsdb, target_loader, device, args.resize,
+            args.max_b_weight, "Evaluation",
         )
         print_evaluation("Fusion", result)
         with open(work_dir / "eval_only.json", "w", encoding="utf-8") as file:
             json.dump(result, file, indent=2, ensure_ascii=False)
         return
 
-    history = []
-    last_target_result = None
-    for epoch in range(start_epoch, args.epochs + 1):
+    if not (args.router_source_img_dir and args.router_source_ann_dir):
+        raise ValueError("Router training requires source image and label paths")
+    source_set = base.ISPRSSingleImageDataset(
+        args.router_source_img_dir, args.router_source_ann_dir, args.resize, None,
+    )
+    train_set, selection_set = source_loaders_indices(
+        source_set, args.seed,
+    )
+    selection_loader = DataLoader(
+        selection_set, batch_size=1, shuffle=False, num_workers=args.num_workers,
+        pin_memory=torch.cuda.is_available(),
+    )
+    print(f"[BiXDED] Source train={len(train_set)} selection={len(selection_set)}", flush=True)
+    initial = evaluate(
+        router, tcsb, tsdb, selection_loader, device, args.resize,
+        args.max_b_weight, "Source selection epoch 0",
+    )
+    best_score = initial["fusion"]["mIoU"]
+    best_epoch = 0
+    best_state = {key: value.detach().cpu().clone()
+                  for key, value in router.state_dict().items()}
+    history = [{"epoch": 0, "source_selection": initial}]
+    for epoch in range(1, args.epochs + 1):
+        ordered_indices = list(train_set.indices)
+        random.Random(args.seed + 2011 * epoch).shuffle(ordered_indices)
+        train_loader = DataLoader(
+            Subset(source_set, ordered_indices), batch_size=1, shuffle=False,
+            num_workers=args.num_workers, pin_memory=torch.cuda.is_available(),
+        )
         train_log = train_one_epoch(
-            router,
-            tcsb,
-            tsdb,
-            train_loader,
-            optimizer,
-            device,
-            args.resize,
-            epoch,
-            args,
+            router, tcsb, tsdb, train_loader, optimizer, device,
+            args.resize, epoch, args,
         )
         log_epoch("Fusion", epoch, args.epochs, train_log)
-
-
-        save_this_epoch = (
-            epoch % args.save_interval == 0 or epoch == args.epochs
+        source_result = evaluate(
+            router, tcsb, tsdb, selection_loader, device, args.resize,
+            args.max_b_weight, "Source selection",
         )
-        recovery_path = work_dir / f"soft_fusion_epoch_{epoch}.pth"
-        if save_this_epoch:
-            save_router_checkpoint(
-                recovery_path,
-                router,
-                optimizer,
-                epoch,
-                args,
-                checkpoint_b,
-                None,
-            )
-
-        target_result = None
-        if epoch % args.eval_interval == 0 or epoch == args.epochs:
-            target_result = evaluate(
-                router,
-                tcsb,
-                tsdb,
-                target_loader,
-                device,
-                args.resize,
-                args.max_b_weight,
-                "Validation",
-            )
-            last_target_result = target_result
-
-        record = {
-            "epoch": epoch,
-            "train_log": train_log,
-            "target_monitor": target_result,
-        }
-        history.append(record)
+        score = source_result["fusion"]["mIoU"]
+        if score > best_score:
+            best_score, best_epoch = score, epoch
+            best_state = {key: value.detach().cpu().clone()
+                          for key, value in router.state_dict().items()}
+        history.append({"epoch": epoch, "train_log": train_log,
+                        "source_selection": source_result})
         with open(work_dir / "history.json", "w", encoding="utf-8") as file:
             json.dump(history, file, indent=2, ensure_ascii=False)
-
-        if save_this_epoch:
+        if epoch % args.save_interval == 0 or epoch == args.epochs:
             save_router_checkpoint(
-                recovery_path,
-                router,
-                optimizer,
-                epoch,
-                args,
-                checkpoint_b,
-                target_result,
+                work_dir / f"router_epoch_{epoch}.pth", router, optimizer,
+                epoch, args, checkpoint_b, None,
             )
 
+    router.load_state_dict(best_state, strict=True)
+    args.source_selected_epoch = best_epoch
+    args.source_selected_miou = best_score
     final_path = work_dir / "final_router.pth"
     save_router_checkpoint(
-        final_path,
-        router,
-        optimizer,
-        args.epochs,
-        args,
-        checkpoint_b,
-        last_target_result,
+        final_path, router, optimizer, best_epoch, args, checkpoint_b, None,
     )
-    print(f"[Fusion] Saved: {final_path}", flush=True)
-    if last_target_result is not None:
-        print_evaluation("Fusion", last_target_result)
-
+    print(f"[BiXDED] Source selected epoch={best_epoch}; saved {final_path}", flush=True)
 
 if __name__ == "__main__":
     main()

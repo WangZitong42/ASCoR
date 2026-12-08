@@ -2,16 +2,20 @@
   "name": "isprs_pr2vi",
   "family": "isprs",
   "checkpoint_experiment": "isprs_pr2vi",
-  "seed": null,
-  "selection_rule": "fixed_final_epoch",
+  "seed": 3407,
   "resize": 512,
   "data": {
     "train_images": "isprs_dg/potsdam_rgb/img_dir/train",
     "train_labels": "isprs_dg/potsdam_rgb/ann_dir/train",
-    "target_images": "isprs_dg/vaihingen_irrg_cross_398/img_dir/val",
-    "target_labels": "isprs_dg/vaihingen_irrg_cross_398/ann_dir/val"
+    "target_images": "isprs_dg/vaihingen_irrg/img_dir/val",
+    "target_labels": "isprs_dg/vaihingen_irrg/ann_dir/val",
+    "router_source": {
+      "images": "isprs_dg/potsdam_rgb/img_dir/train",
+      "labels": "isprs_dg/potsdam_rgb/ann_dir/train"
+    }
   },
   "fusion": {
+    "seed": 3407,
     "epochs": 3,
     "lr": 0.0002,
     "weight_decay": 0.0001,
@@ -19,7 +23,8 @@
     "hidden_dim": 32,
     "router_scale": 0.5,
     "negative_cost": 1.5,
-    "max_b_weight": 0.2,
+    "max_b_weight": 0.4,
+    "lambda_anchor": 0.02,
     "lambda_xded": 0.5,
     "xded_temperature": 4.0,
     "xded_warmup_epochs": 1,
@@ -74,7 +79,6 @@
     "max_rescue_weight": 0.8,
     "rescue_ramp_epochs": 2,
     "structure_scale": 0.05,
-    "eval_interval": 5,
     "save_interval": 1,
     "class_weights": "0.8,1.0,1.1,1.1,1.5,1.5"
   }

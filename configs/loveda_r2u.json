@@ -2,16 +2,20 @@
   "name": "loveda_r2u",
   "family": "loveda",
   "checkpoint_experiment": "loveda_r2u",
-  "seed": null,
-  "selection_rule": "fixed_final_epoch",
+  "seed": 3407,
   "resize": 512,
   "data": {
     "train_images": "LoveDA/Train/Rural/images_png",
     "train_labels": "LoveDA/Train/Rural/masks_png",
     "target_images": "LoveDA/Val/Urban/images_png",
-    "target_labels": "LoveDA/Val/Urban/masks_png"
+    "target_labels": "LoveDA/Val/Urban/masks_png",
+    "router_source": {
+      "images": "LoveDA/Val/Rural/images_png",
+      "labels": "LoveDA/Val/Rural/masks_png"
+    }
   },
   "fusion": {
+    "seed": 3407,
     "epochs": 3,
     "lr": 0.0002,
     "weight_decay": 0.0001,
@@ -19,7 +23,8 @@
     "hidden_dim": 32,
     "router_scale": 0.5,
     "negative_cost": 1.5,
-    "max_b_weight": 0.2,
+    "max_b_weight": 0.4,
+    "lambda_anchor": 0.02,
     "lambda_xded": 0.5,
     "xded_temperature": 4.0,
     "xded_warmup_epochs": 1,
@@ -75,7 +80,6 @@
     "max_rescue_weight": 0.8,
     "rescue_ramp_epochs": 2,
     "structure_scale": 0.05,
-    "eval_interval": 5,
     "save_interval": 1,
     "class_weights": "0.8,1.1,1.1,1.1,1.5,1.5,1.5"
   }

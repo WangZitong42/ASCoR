@@ -31,6 +31,8 @@ def build_plan(args):
     config = json.loads(config_path.read_text())
     if args.seed is not None:
         config["seed"] = args.seed
+        if "seed" in config["fusion"]:
+            config["fusion"]["seed"] = args.seed
     paths = {"data_root": "data", "checkpoint_root": "checkpoints", "output_root": "outputs"}
     local = ROOT / "paths.local.json"
     if local.is_file():
@@ -57,7 +59,6 @@ def build_plan(args):
     target_ann = resolve(config["data"]["target_labels"], data_root)
     shared = {"resize": config["resize"], "device": args.device, "seed": config["seed"]}
     data_train = {"train_img_dir": train_img, "train_ann_dir": train_ann}
-    data_val = {"val_img_dir": target_img, "val_ann_dir": target_ann}
     data_target = {"target_img_dir": target_img, "target_ann_dir": target_ann}
     family = config["family"]
     modules = {
@@ -69,10 +70,17 @@ def build_plan(args):
                 if k not in {"probe_epochs", "rank_conversion", "eval_interval"}}
     a_options = {**a_params, **shared, **data_train,
                  "checkpoint": sam, "work_dir": weight_dir / "tcsb"}
-    b_options = {**config["tsdb"], **shared, **data_train, **data_val,
+    b_options = {**config["tsdb"], **shared, **data_train,
                  "sam_ckpt": sam, "tcsb_lora_ckpt": weights["tcsb"],
                  "work_dir": weight_dir / "tsdb"}
-    fusion_options = {**config["fusion"], **shared, **data_train, **data_target,
+    router_source = config["data"].get("router_source")
+    source_options = ({
+        "router_source_img_dir": resolve(router_source["images"], data_root),
+        "router_source_ann_dir": resolve(router_source["labels"], data_root),
+    } if router_source else {})
+    fusion_shared = {**shared, "seed": config["fusion"].get("seed", config["seed"])}
+    fusion_options = {**config["fusion"], **fusion_shared, **data_train, **data_target,
+                      **source_options,
                       "sam_ckpt": sam, "tcsb_lora_ckpt": weights["tcsb"],
                       "tsdb_ckpt": weights["tsdb"], "work_dir": weight_dir / "fusion"}
     options = {"tcsb": a_options, "tsdb": b_options, "fusion": fusion_options}
@@ -82,14 +90,20 @@ def build_plan(args):
                               work_dir=output_root / config["name"])
         fusion_options.pop("train_img_dir")
         fusion_options.pop("train_ann_dir")
+        for key in source_options:
+            fusion_options.pop(key)
     else:
         if config.get("evaluation_only"):
             raise ValueError("This is an evaluation-only transfer; train loveda_u2r instead")
-        stages = ["tcsb", "tsdb", "fusion"] if args.stage == "all" else [args.stage]
+        fusion_options.pop("target_img_dir")
+        fusion_options.pop("target_ann_dir")
+        stages = ["tcsb", "tsdb", "fusion"] if args.stage == "all" else [
+            "fusion" if args.stage == "router" else args.stage
+        ]
     plan = []
     for stage in stages:
         required = [sam]
-        if stage != "tcsb":
+        if args.mode == "test":
             required += [target_img, target_ann]
         if args.mode == "train":
             required += [train_img, train_ann]
@@ -97,6 +111,10 @@ def build_plan(args):
             required.append(weights["tcsb"])
         if stage == "fusion":
             required.append(weights["tsdb"])
+            if args.mode == "train":
+                if not source_options:
+                    raise ValueError("Fusion training needs data.router_source in its config")
+                required.extend(source_options.values())
         if args.mode == "test":
             required.append(weights["fusion"])
         plan.append({"stage": stage, "module": modules[stage], "options": options[stage],
@@ -110,7 +128,7 @@ def main():
     choice = parser.add_mutually_exclusive_group(required=True)
     choice.add_argument("--experiment", choices=[p.stem for p in sorted((ROOT / "configs").glob("*.json"))])
     choice.add_argument("--config", help="Custom JSON config; relative paths resolve from repo root")
-    parser.add_argument("--stage", choices=["all", "tcsb", "tsdb", "fusion"], default="all")
+    parser.add_argument("--stage", choices=["all", "tcsb", "tsdb", "router", "fusion"], default="all")
     parser.add_argument("--data-root")
     parser.add_argument("--checkpoint-root")
     parser.add_argument("--output-root")

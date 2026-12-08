@@ -9,7 +9,7 @@ def progress(*args, **kwargs):
 
 
 def log_epoch(stage, epoch, epochs, metrics):
-    keys = ("loss_total", "loss_ce", "loss_xded", "loss_cons") if stage == "Fusion" else ("loss_total", "loss_rescue")
+    keys = ("loss_total", "loss_ce", "loss_xded", "loss_cons", "loss_anchor") if stage == "Fusion" else ("loss_total", "loss_rescue")
     values = " ".join(
         f"{key}={float(metrics[key]):.4f}" for key in keys if key in metrics
     )

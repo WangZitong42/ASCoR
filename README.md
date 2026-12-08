@@ -1,6 +1,8 @@
 # ASCoR
 
 Source-only domain generalization for remote sensing semantic segmentation.
+ASCoR combines a text-conditioned semantic branch, a task-specific dense
+branch, and the BiXDED spatial router.
 
 ## Installation
 
@@ -53,16 +55,15 @@ data/
   isprs_dg/
     potsdam_irrg/{img_dir,ann_dir}/{train,val}/
     potsdam_rgb/{img_dir,ann_dir}/{train,val}/
-    vaihingen_irrg_cross_344/{img_dir,ann_dir}/train/
-    vaihingen_irrg_cross_398/{img_dir,ann_dir}/val/
+    vaihingen_irrg/{img_dir,ann_dir}/{train,val}/
   OpenEarthMap/
     img_dir/val/
     ann_dir/val/
 ```
 
-Braces list the required subdirectories. Use PNG images and masks with matching filenames. Potsdam RGB training uses the corresponding Potsdam IRRG training masks, as specified in the configs.
+Use PNG images and masks with matching filenames. Place the 344 Vaihingen training patches under `train` and the 398 validation patches under `val`.
 
-- **LoveDA:** keep raw mask IDs 0..7. ID 0 is ignored; IDs 1..7 are mapped to training IDs 0..6 by the loader.
+- **LoveDA:** keep raw mask IDs 0..7.
 - **ISPRS:** use mask IDs 0..5, with 255 ignored.
 - **OpenEarthMap:** use the prepared 384-pair subset. Map original mask IDs to LoveDA raw IDs: `0→0, 1→5, 2→1, 3→1, 4→3, 5→6, 6→4, 7→7, 8→2`.
 
@@ -73,3 +74,28 @@ cp paths.example.json paths.local.json
 ```
 
 Set `data_root` in `paths.local.json` to your dataset directory, keeping the same folder layout.
+
+## Weights and evaluation
+
+Download the checkpoint archives from this repository's weights release and
+extract them into `checkpoints/`. Put the SAM3 base checkpoint at
+`checkpoints/pretrained/sam3.pt`.
+
+```bash
+mkdir -p checkpoints
+for archive in downloaded_weights/*.zip; do unzip -oq "$archive" -d checkpoints; done
+python run.py test --experiment loveda_u2r
+```
+
+The eight archives cover six ISPRS transfers and LoveDA U→R / R→U.
+LoveDA U→OpenEarthMap reuses the U→R weights:
+
+```bash
+python run.py test --experiment loveda_u2oem
+```
+
+To train the BiXDED router with the provided expert weights:
+
+```bash
+python run.py train --experiment loveda_u2r --stage router
+```
